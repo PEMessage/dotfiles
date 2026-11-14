@@ -76,11 +76,11 @@ command = "herdr-passthough if-proc '^(g?(view|l?n?vim?x?))(diff)?$' alt+shift+x
 [[keys.command]]
 key = ["alt+shift+i", "ctrl+alt+i"]
 type = "shell"
-description = "copy pane path to clipboard"
+description = "copy pane path to Herdr clipboard"
 command = "$HOME/.config/herdr/bin/herdr-clipboard copy-path"
 
 [[keys.command]]
 key = ["alt+shift+o", "ctrl+alt+o"]
 type = "shell"
-description = "paste clipboard into pane"
+description = "paste Herdr clipboard into pane"
 command = "$HOME/.config/herdr/bin/herdr-clipboard paste"

@@ -1,27 +1,50 @@
 #!/usr/bin/env python3
 """Clipboard helpers for Herdr keybindings.
 
+Herdr's clipboard is a plain text file in the per-user runtime directory, so
+copy/paste no longer needs wl-copy, wl-paste, xclip, or any other helper:
+
+  Linux    $XDG_RUNTIME_DIR/herdr/clipboard/clipboard.txt
+           (normally /run/user/$UID/herdr/clipboard/clipboard.txt)
+  Windows  %LOCALAPPDATA%\\herdr\\clipboard\\clipboard.txt
+  fallback $TMPDIR/herdr-clipboard-$UID/clipboard.txt
+
+`copy-path` also makes a best-effort copy available to the host desktop:
+
+  * Windows: writes CF_UNICODETEXT through the Win32 API.
+  * Linux:   injects an OSC 52 write into the active pane's PTY. Herdr parses
+             OSC 52 from pane output and forwards it to the attached client,
+             which writes the host clipboard with its native backend or OSC 52.
+
+Host bridging is best-effort: the local Herdr clipboard above is always the
+authoritative copy used by `paste`.
+
+OSC 52 reads are not supported by Herdr, so `paste` always reads the local
+Herdr clipboard file.
+
 Usage:
   herdr-clipboard copy-path   Copy the active pane's working directory.
-  herdr-clipboard paste       Paste the system clipboard into the active pane
+  herdr-clipboard paste       Paste Herdr's clipboard into the active pane
                               using Herdr's bracketed-paste handling.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
-import shutil
 import socket
-import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 
 REQUEST_ID = "herdr-clipboard"
 LOG_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "herdr-clipboard.log",
 )
+CLIPBOARD_NAME = "clipboard.txt"
 
 
 def log(message: str) -> None:
@@ -33,36 +56,90 @@ def log(message: str) -> None:
         pass
 
 
+def config_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "herdr"
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if appdata:
+            return Path(appdata) / "herdr"
+        profile = os.environ.get("USERPROFILE")
+        if profile:
+            return Path(profile) / "AppData" / "Roaming" / "herdr"
+    home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+    if home:
+        return Path(home) / ".config" / "herdr"
+    return Path(tempfile.gettempdir()) / "herdr"
+
+
 def socket_path() -> str:
     explicit = os.environ.get("HERDR_SOCKET_PATH")
     if explicit:
         return explicit
-    config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.join(
-        os.environ.get("HOME", ""), ".config"
-    )
-    session = os.environ.get("HERDR_SESSION") or "default"
-    return os.path.join(config_home, "herdr", "sessions", session, "herdr.sock")
+    session = os.environ.get("HERDR_SESSION")
+    base = config_dir()
+    if session and session != "default":
+        base = base / "sessions" / session
+    return str(base / "herdr.sock")
 
 
-def request(method: str, params: dict) -> dict:
-    path = socket_path()
-    payload = json.dumps({"id": REQUEST_ID, "method": method, "params": params}) + "\n"
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-        sock.settimeout(5)
+def exchange(path: str, payload: bytes, timeout: float) -> bytes:
+    if os.name == "nt":
+        pipe_name = path
+        if not pipe_name.startswith("\\\\"):
+            pipe_name = "\\\\.\\pipe\\" + pipe_name
         try:
-            sock.connect(path)
-        except OSError as err:
-            raise SystemExit(f"herdr-clipboard: cannot reach {path}: {err}") from err
-        sock.sendall(payload.encode())
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.WaitNamedPipeW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32]
+            kernel32.WaitNamedPipeW.restype = ctypes.c_int
+            kernel32.WaitNamedPipeW(pipe_name, max(1, int(timeout * 1000)))
+        except Exception:
+            pass
+        with open(pipe_name, "r+b", buffering=0) as stream:
+            view = memoryview(payload)
+            while view:
+                written = stream.write(view)
+                if not written:
+                    raise OSError("named pipe closed during write")
+                view = view[written:]
+            stream.flush()
+            buf = b""
+            while not buf.endswith(b"\n"):
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            return buf
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(path)
+        sock.sendall(payload)
         buf = b""
         while not buf.endswith(b"\n"):
             chunk = sock.recv(65536)
             if not chunk:
                 break
             buf += chunk
+        return buf
+
+
+def request(method: str, params: dict, timeout: float = 5.0) -> dict:
+    path = socket_path()
+    payload = json.dumps({"id": REQUEST_ID, "method": method, "params": params}) + "\n"
+    try:
+        buf = exchange(path, payload.encode(), timeout)
+    except OSError as err:
+        raise SystemExit(f"herdr-clipboard: cannot reach {path}: {err}") from err
     if not buf:
         raise SystemExit("herdr-clipboard: no reply from herdr")
-    reply = json.loads(buf.decode())
+    try:
+        reply = json.loads(buf.decode())
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise SystemExit(f"herdr-clipboard: invalid reply from herdr: {err}") from err
     if "error" in reply:
         raise SystemExit(f"herdr-clipboard: request rejected: {reply['error']}")
     return reply
@@ -75,67 +152,276 @@ def active_pane_id() -> str:
     return pane_id
 
 
-def clipboard_read() -> str:
-    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
-        cmd = ["wl-paste", "--no-newline"]
-    elif shutil.which("xclip"):
-        cmd = ["xclip", "-o", "-selection", "clipboard"]
-    else:
-        raise SystemExit("herdr-clipboard: no clipboard tool found (wl-paste or xclip)")
-    try:
-        return subprocess.run(
-            cmd, check=True, capture_output=True, text=True, timeout=5
-        ).stdout
-    except (OSError, subprocess.SubprocessError) as err:
-        raise SystemExit(f"herdr-clipboard: cannot read clipboard: {err}") from err
+def runtime_dir() -> Path:
+    explicit = os.environ.get("HERDR_CLIPBOARD_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
 
-
-def clipboard_write(text: str) -> None:
-    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
-        cmd = ["wl-copy"]
-    elif shutil.which("xclip"):
-        cmd = ["xclip", "-selection", "clipboard", "-in"]
-    else:
-        raise SystemExit("herdr-clipboard: no clipboard tool found (wl-copy or xclip)")
-    try:
-        subprocess.run(cmd, input=text, text=True, check=True, timeout=5)
-    except (OSError, subprocess.SubprocessError) as err:
-        raise SystemExit(f"herdr-clipboard: cannot write clipboard: {err}") from err
-
-
-def notify(title: str, body: str) -> None:
-    herdr = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr")
-    if not herdr:
-        return
-    try:
-        subprocess.run(
-            [herdr, "notification", "show", title, "--body", body],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
+    if os.name == "nt":
+        base = (
+            os.environ.get("LOCALAPPDATA")
+            or os.environ.get("APPDATA")
+            or os.environ.get("TEMP")
         )
-    except (OSError, subprocess.SubprocessError):
+        if base:
+            return Path(base) / "herdr" / "clipboard"
+        return Path(tempfile.gettempdir()) / "herdr-clipboard"
+
+    uid = getattr(os, "getuid", lambda: "user")()
+    for candidate in (os.environ.get("XDG_RUNTIME_DIR"), f"/run/user/{uid}"):
+        if candidate and os.path.isdir(candidate):
+            return Path(candidate) / "herdr" / "clipboard"
+    base = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return Path(base) / f"herdr-clipboard-{uid}"
+
+
+def clipboard_path() -> Path:
+    return runtime_dir() / CLIPBOARD_NAME
+
+
+def local_write(text: str) -> None:
+    directory = runtime_dir()
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != "nt":
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
+    except OSError as err:
+        raise SystemExit(f"herdr-clipboard: cannot create {directory}: {err}") from err
+
+    data = text.encode("utf-8")
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".clipboard-", dir=directory)
+    except OSError as err:
+        raise SystemExit(f"herdr-clipboard: cannot create clipboard file: {err}") from err
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, clipboard_path())
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    if os.name != "nt":
+        try:
+            os.chmod(clipboard_path(), 0o600)
+        except OSError:
+            pass
+
+
+def local_read() -> str:
+    try:
+        return clipboard_path().read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+    except OSError as err:
+        raise SystemExit(f"herdr-clipboard: cannot read clipboard: {err}") from err
+    except UnicodeDecodeError as err:
+        raise SystemExit(f"herdr-clipboard: clipboard is not valid UTF-8: {err}") from err
+
+
+def osc52_payload(text: str) -> bytes:
+    encoded = base64.b64encode(text.encode("utf-8"))
+    return b"\x1b]52;c;" + encoded + b"\x07"
+
+
+def pane_pty_paths() -> list[str]:
+    """Return PTY device paths used by the active pane's processes."""
+    pane_id = os.environ.get("HERDR_ACTIVE_PANE_ID") or os.environ.get("HERDR_PANE_ID")
+    if not pane_id or not sys.platform.startswith("linux"):
+        return []
+    try:
+        info = request(
+            "pane.process_info", {"pane_id": pane_id}, timeout=1.0
+        )["result"]["process_info"]
+    except (KeyError, TypeError, SystemExit):
+        return []
+    if not isinstance(info, dict):
+        return []
+
+    pids: list[int] = []
+    for process in info.get("foreground_processes") or []:
+        pid = process.get("pid") if isinstance(process, dict) else None
+        if isinstance(pid, int):
+            pids.append(pid)
+    shell_pid = info.get("shell_pid")
+    if isinstance(shell_pid, int):
+        pids.append(shell_pid)
+
+    paths: list[str] = []
+    for pid in pids:
+        for fd in ("0", "1", "2"):
+            try:
+                target = os.readlink(f"/proc/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith("/dev/pts/"):
+                paths.append(target)
+    return paths
+
+
+def tty_paths() -> list[str]:
+    paths: list[str] = []
+    explicit = os.environ.get("HERDR_CLIPBOARD_TTY")
+    if explicit:
+        paths.append(explicit)
+
+    if hasattr(os, "ttyname"):
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None and stream.isatty():
+                    paths.append(os.ttyname(stream.fileno()))
+            except (OSError, ValueError):
+                pass
+
+    paths.extend(pane_pty_paths())
+
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for path in paths:
+        if path not in seen:
+            seen.add(path)
+            deduped.append(path)
+    return deduped
+
+
+def osc52_write(text: str) -> bool:
+    """Write OSC 52 to a terminal so Herdr can forward it to the host clipboard."""
+    payload = osc52_payload(text)
+    flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOCTTY", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    for path in tty_paths():
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            continue
+        try:
+            os.write(fd, payload)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        return True
+    return False
+
+
+def windows_clipboard_write(text: str) -> bool:
+    """Write text with the native Win32 clipboard API (no clip.exe needed)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
+        user32.SetClipboardData.restype = wintypes.HANDLE
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalFree.restype = wintypes.HGLOBAL
+    except Exception:
+        return False
+
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    data = text.encode("utf-16-le") + b"\x00\x00"
+
+    opened = False
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.01)
+    if not opened:
+        return False
+
+    handle = None
+    try:
+        if not user32.EmptyClipboard():
+            return False
+        handle = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not handle:
+            return False
+        locked = kernel32.GlobalLock(handle)
+        if not locked:
+            return False
+        try:
+            ctypes.memmove(locked, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(handle)
+        if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+            return False
+        handle = None  # Ownership moved to the clipboard.
+        return True
+    finally:
+        if handle:
+            kernel32.GlobalFree(handle)
+        user32.CloseClipboard()
+
+
+def host_clipboard_write(text: str) -> bool:
+    if os.name == "nt" and windows_clipboard_write(text):
+        return True
+    return osc52_write(text)
+
+
+def notify(title: str, body: str | None = None) -> None:
+    params = {"title": title}
+    if body:
+        params["body"] = body
+    try:
+        request("notification.show", params, timeout=1.0)
+    except (SystemExit, OSError, ValueError):
         pass
 
 
 def copy_path() -> None:
+    pane_id = active_pane_id()
     cwd = os.environ.get("HERDR_ACTIVE_PANE_CWD")
     if not cwd:
-        pane = request("pane.get", {"pane_id": active_pane_id()})["result"]["pane"]
+        pane = request("pane.get", {"pane_id": pane_id})["result"]["pane"]
         cwd = pane.get("foreground_cwd") or pane.get("cwd")
     if not cwd:
         raise SystemExit("herdr-clipboard: cannot resolve the active pane path")
-    clipboard_write(cwd)
-    log(f"copy-path pane={active_pane_id()} path={cwd}")
+    local_write(cwd)
+    try:
+        host_copy = host_clipboard_write(cwd)
+    except Exception as err:  # Host bridging must never break the local copy.
+        log(f"copy-path host clipboard failed: {err}")
+        host_copy = False
+    log(f"copy-path pane={pane_id} path={cwd} host={int(host_copy)}")
     notify("Copied path", cwd)
 
 
 def paste() -> None:
-    text = clipboard_read()
+    pane_id = active_pane_id()
+    text = local_read()
     if not text:
-        log(f"paste pane={active_pane_id()} skipped=empty")
-        notify("Nothing to paste", "System clipboard is empty")
+        log(f"paste pane={pane_id} skipped=empty")
+        notify("Nothing to paste", "Herdr clipboard is empty")
         return
     # Drop the single trailing newline clipboard tools commonly append so the
     # paste lands at the prompt instead of starting a blank line.
@@ -147,23 +433,22 @@ def paste() -> None:
     # the text without submitting it.
     request(
         "pane.send_input",
-        {"pane_id": active_pane_id(), "text": text, "keys": []},
+        {"pane_id": pane_id, "text": text, "keys": []},
     )
-    log(f"paste pane={active_pane_id()} chars={len(text)}")
+    log(f"paste pane={pane_id} chars={len(text)}")
 
 
 def main(argv: list[str]) -> int:
-    if len(argv) != 2 or argv[1] not in {"copy-path", "paste"}:
+    commands = {"copy-path": copy_path, "paste": paste}
+    if len(argv) != 2 or argv[1] not in commands:
         print(__doc__.strip(), file=sys.stderr)
         return 2
+    command = argv[1]
     try:
-        if argv[1] == "copy-path":
-            copy_path()
-        else:
-            paste()
+        commands[command]()
     except SystemExit as err:
         message = str(err) or "unknown error"
-        log(f"{argv[1]} failed: {message}")
+        log(f"{command} failed: {message}")
         notify("herdr-clipboard", message)
         raise
     return 0
