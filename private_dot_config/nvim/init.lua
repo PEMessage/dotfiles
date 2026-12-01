@@ -3360,8 +3360,144 @@ require("lazy").setup({
         enabled = true,
         ft = {'c', 'cpp'},
         cmd = {
-            'ClangdTypeHierarchy'
-        }
+            'ClangdTypeHierarchy',
+            'ClangdInlayHintStyle',
+        },
+        config = function ()
+            -- clangd hard-codes the parameter hint label as "arg:" (InlayHints.cpp
+            -- processCall: Suffix = ": "), so the server has no style option.
+            -- Rewrite the label on the client instead, which allows switching
+            -- between "arg:" and "/*arg*/" at runtime.
+            --
+            -- NOTE: the handler is installed per client (client.handlers), so
+            -- only clangd/clice are affected. Doing it in vim.lsp.config('*',
+            -- { handlers = ... }) here would be too late: this plugin is
+            -- loaded on LspAttach, after the client has already been created.
+            if vim.g.clangd_inlayhint_style_loaded then
+                return
+            end
+            vim.g.clangd_inlayhint_style_loaded = true
+
+            local style = "colon" -- "colon" | "comment", colon is the default
+            local is_clangd = function(client)
+                return client.name == "clangd" or client.name == "clice"
+            end
+
+            -- clangd sends label parts, e.g. { { value = "arg:" } }.
+            -- Drop the last colon and wrap whatever remains.
+            local function rewrite(hint)
+                -- LSP: InlayHintKind.Type = 1, Parameter = 2.
+                -- Only parameters match; type hints look like ": int".
+                if hint.kind ~= 2 then
+                    return
+                end
+
+                local label = hint.label
+                local text, is_string
+                if type(label) == 'string' then
+                    text, is_string = label, true
+                elseif type(label) == 'table' then
+                    local parts = {}
+                    for _, part in ipairs(label) do
+                        parts[#parts + 1] = part.value or ''
+                    end
+                    text = table.concat(parts)
+                end
+
+                if not text or text:sub(-1) ~= ':' then
+                    return
+                end
+
+                text = '/*' .. text:sub(1, -2) .. '*/'
+                hint.label = is_string and text or { { value = text } }
+                hint.paddingRight = true
+            end
+
+            local patched = setmetatable({}, { __mode = 'k' })
+
+            local function patch(client)
+                if patched[client] then
+                    return
+                end
+                patched[client] = true
+
+                -- Per-client handler: only this client's inlayHint responses
+                -- are intercepted, the global |vim.lsp.handlers| stays untouched.
+                local default = client.handlers['textDocument/inlayHint']
+                    or vim.lsp.handlers['textDocument/inlayHint']
+
+                client.handlers['textDocument/inlayHint'] = function(err, result, ctx, config)
+                    if err or style ~= 'comment' or type(result) ~= 'table' then
+                        return default(err, result, ctx, config)
+                    end
+
+                    for _, hint in ipairs(result) do
+                        rewrite(hint)
+                    end
+
+                    return default(err, result, ctx, config)
+                end
+            end
+
+            local function patch_clients()
+                for _, client in ipairs(vim.lsp.get_clients()) do
+                    if is_clangd(client) then
+                        patch(client)
+                    end
+                end
+            end
+
+            patch_clients()
+            vim.api.nvim_create_autocmd('LspAttach', {
+                callback = function(args)
+                    local client = vim.lsp.get_client_by_id(args.data.client_id)
+                    if client and is_clangd(client) then
+                        patch(client)
+                    end
+                end,
+            })
+
+            local function refresh()
+                -- The label is cached when the response arrives, so a style
+                -- change only takes effect after asking the server again.
+                for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+                    if
+                        vim.api.nvim_buf_is_loaded(bufnr)
+                        and vim.lsp.inlay_hint.is_enabled({ bufnr = bufnr })
+                    then
+                        local has_clangd = vim.iter(vim.lsp.get_clients({ bufnr = bufnr }))
+                            :any(function(c)
+                                return c.name == "clangd" or c.name == "clice"
+                            end)
+                        if has_clangd then
+                            vim.lsp.inlay_hint.enable(true, { bufnr = bufnr })
+                        end
+                    end
+                end
+            end
+
+            local function set_style(new_style)
+                assert(
+                    new_style == "colon" or new_style == "comment",
+                    "ClangdInlayHintStyle: expected 'colon' or 'comment'"
+                )
+                style = new_style
+                refresh()
+                vim.notify("Clangd inlay hint style: " .. style)
+            end
+
+            vim.api.nvim_create_user_command('ClangdInlayHintStyle', function(opts)
+                local new_style = opts.args ~= "" and opts.args
+                    or (style == "comment" and "colon" or "comment")
+                set_style(new_style)
+            end, {
+                nargs = '?',
+                complete = function()
+                    return { 'colon', 'comment' }
+                end,
+                desc = 'Switch clangd inlay hint style (colon | comment)',
+            })
+        end,
     },
 
     {
