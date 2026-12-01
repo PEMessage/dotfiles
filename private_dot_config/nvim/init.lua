@@ -3012,7 +3012,7 @@ require("lazy").setup({
                     -- See: https://clangd.llvm.org/guides/system-headers#query-driver
                     -- NixOS will not have stdpath
                     -- will run something like `/custom/compiler -E -xc++ -v /dev/null`
-                    '--query-driver=**/c++,**/g++,**/clang,**/cc,**/arm-none-eabi**'
+                    '--query-driver=**/gcc,**/c++,**/g++,**/clang,**/cc,**/arm-none-eabi**'
                 }
             })
             -- Now clice is enabled when clice.toml is found in the project (or any parent directory)
