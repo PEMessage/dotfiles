@@ -1,4 +1,4 @@
-# Alias and Basic Setting
+﻿# Alias and Basic Setting
 # # =========================================
 
     Remove-Item alias:curl
@@ -17,6 +17,8 @@
 # # =========================================
 
     Set-PSReadLineOption -EditMode Emacs
+
+    Set-PSReadLineOption -HistorySavePath "$env:APPDATA\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.hist"
 
 
 
